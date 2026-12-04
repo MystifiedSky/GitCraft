@@ -119,6 +119,11 @@ syntect = { version = "5", default-features = false, features = ["default-fancy"
 # Extra syntax definitions for common formats the syntect defaults lack (TypeScript, TOML, ...).
 two-face = { version = "0.5", default-features = false, features = ["syntect-fancy"] }
 similar = "3"
+# The rustext code and diff editor (GPL-3.0-or-later, https://github.com/zeuros/rustext). Keep every
+# rustext crate on the same version.
+rustext-egui = { version = "0.2.1", features = ["storytold-egui"] }
+rustext-diff = "0.2.1"
+rustext-syntax = "0.2.1"
 # The in-app terminal's screen: escape sequences and the character grid.
 alacritty_terminal = "0.26"
 # Hosted descriptions and comments.

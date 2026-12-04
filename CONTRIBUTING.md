@@ -27,6 +27,16 @@ node --test scripts/changelog-release.test.mjs
 
 Run the app with `cargo run --locked` and exercise the affected behavior in a disposable repository. For Git operations, check the resulting branch, index, and working tree as well as the visible result.
 
+To try an unreleased [rustext](https://github.com/zeuros/rustext) change, check rustext out next to GitCraft and point every rustext crate at it in the root `Cargo.toml`'s `[patch.crates-io]`, then build without `--locked`. Never commit this override:
+
+```toml
+rustext-core = { path = "../rustext/crates/rustext-core" }
+rustext-diff = { path = "../rustext/crates/rustext-diff" }
+rustext-syntax = { path = "../rustext/crates/rustext-syntax" }
+rustext-egui = { path = "../rustext/crates/rustext-egui" }
+rustext-workspace = { path = "../rustext/crates/rustext-workspace" }
+```
+
 See [TESTING.md](TESTING.md) for Ubuntu/WSL and macOS setup and the desktop smoke-test checklist. Pull requests run the test workflow on Windows, Ubuntu, and macOS.
 
 ## Submit a pull request

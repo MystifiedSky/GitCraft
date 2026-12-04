@@ -5,6 +5,9 @@ updates:
     schedule:
       interval: weekly
     groups:
+      # Before cargo-patches: a dependency joins the first group it matches.
+      rustext:
+        patterns: ["rustext-*"]
       cargo-patches:
         applies-to: version-updates
         patterns: ["*"]
