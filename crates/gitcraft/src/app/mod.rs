@@ -16,7 +16,6 @@ mod external_tools;
 mod fonts;
 mod graph;
 mod guard;
-mod highlight;
 mod history;
 mod keys;
 mod local_work;
@@ -39,7 +38,6 @@ mod screen;
 mod tabs;
 pub(crate) mod updater;
 mod terminal;
-mod textdiff;
 pub mod theme;
 mod toolbar;
 mod weblinks;
@@ -900,7 +898,7 @@ impl App {
             self.shot_since = Instant::now();
             return;
         }
-        let busy = self.diffs.values().any(|d| matches!(d.versions, Some(repo::Loaded::Loading)) || d.comparing.is_some())
+        let busy = self.diffs.values().any(|d| matches!(d.versions, Some(repo::Loaded::Loading)))
             || self.repos.values().any(|r| r.history_ui.loading || matches!(r.conflict_ui.info, Some(repo::Loaded::Loading)));
         if self.shot_at > 0 && (self.frames < self.shot_at + self.shot_wait || (busy && self.shot_since.elapsed() < timeout)) {
             return;

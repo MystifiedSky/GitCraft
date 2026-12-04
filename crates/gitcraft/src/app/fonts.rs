@@ -6,9 +6,6 @@
 use egui::epaint::text::{FontInsert, FontPriority, InsertFontFamily};
 use egui::{Context, FontData, FontDefinitions, FontFamily, FontId};
 use std::sync::{Arc, OnceLock};
-use unicode_properties::emoji::{EmojiStatus, UnicodeEmoji};
-#[cfg(windows)]
-use unicode_segmentation::UnicodeSegmentation;
 
 const SEMIBOLD: &str = "semibold";
 const BOLD: &str = "bold";
@@ -141,126 +138,6 @@ fn load_windows_emoji(ctx: &Context, families: Vec<FontFamily>) {
     });
 }
 
-pub(super) fn emoji_cluster(cluster: &str) -> bool {
-    if let Some(tags) = cluster
-        .strip_prefix('\u{1f3f4}')
-        .and_then(|s| s.strip_suffix('\u{e007f}'))
-        && !tags.is_empty()
-        && tags.chars().all(|c| matches!(c, '\u{e0061}'..='\u{e007a}'))
-    {
-        return true;
-    }
-    if let Some(key) = cluster.strip_suffix('\u{20e3}') {
-        let key = key.strip_suffix('\u{fe0f}').unwrap_or(key);
-        return key.len() == 1
-            && key
-                .bytes()
-                .all(|c| c.is_ascii_digit() || matches!(c, b'#' | b'*'));
-    }
-    let mut flag = cluster.chars();
-    let regional = |c: char| matches!(c, '\u{1f1e6}'..='\u{1f1ff}');
-    if flag.next().is_some_and(regional)
-        && flag.next().is_some_and(regional)
-        && flag.next().is_none()
-    {
-        return true;
-    }
-    let joined = cluster.contains('\u{200d}');
-    cluster.split('\u{200d}').all(|part| {
-        let mut chars = part.chars().peekable();
-        let Some(base) = chars.next().filter(|c| !c.is_ascii() && c.is_emoji_char()) else {
-            return false;
-        };
-        // U+FE0E asks for the text style, so such a sequence doesn't belong to the emoji font.
-        if chars.next_if_eq(&'\u{fe0e}').is_some() {
-            return false;
-        }
-        let presentation = chars.next_if_eq(&'\u{fe0f}').is_some();
-        let modifier = chars
-            .next_if(|c| matches!(c, '\u{1f3fb}'..='\u{1f3ff}'))
-            .is_some();
-        let status = base.emoji_status();
-        let valid_modifier = matches!(
-            status,
-            EmojiStatus::EmojiModifierBase | EmojiStatus::EmojiPresentationAndModifierBase
-        );
-        let default_emoji = matches!(
-            status,
-            EmojiStatus::EmojiPresentation
-                | EmojiStatus::EmojiPresentationAndModifierBase
-                | EmojiStatus::EmojiPresentationAndEmojiComponent
-                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
-        );
-        chars.next().is_none()
-            && (!modifier || valid_modifier)
-            && (joined || presentation || modifier || default_emoji)
-    })
-}
-
-pub(super) fn use_emoji_font(ctx: &Context) -> bool {
-    #[cfg(windows)]
-    {
-        ctx.fonts(|fonts| fonts.definitions().font_data.contains_key(WINDOWS_EMOJI))
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = ctx;
-        false
-    }
-}
-
-// Choose one face for the whole grapheme. The editor's normal fallback starts with the first
-// scalar, which can be in an older text font that has no ligature for the complete emoji.
-pub(super) fn compose_emoji(job: &mut egui::text::LayoutJob, enabled: bool) {
-    #[cfg(windows)]
-    {
-        use egui::epaint::text::ByteIndex;
-        if !enabled || job.text.is_ascii() {
-            return;
-        }
-        let mut ranges = job
-            .text
-            .grapheme_indices(true)
-            .filter(|(_, cluster)| !cluster.is_ascii() && emoji_cluster(cluster))
-            .map(|(start, cluster)| start..start + cluster.len())
-            .peekable();
-        if ranges.peek().is_none() {
-            return;
-        }
-        let text_sections = std::mem::take(&mut job.sections);
-        for section in text_sections {
-            let end = section.byte_range.end.0;
-            let mut start = section.byte_range.start.0;
-            let mut leading = section.leading_space;
-            while start < end {
-                while ranges.peek().is_some_and(|emoji| emoji.end <= start) {
-                    ranges.next();
-                }
-                let (next, emoji) = match ranges.peek() {
-                    Some(range) if range.start <= start => (end.min(range.end), true),
-                    Some(range) => (end.min(range.start), false),
-                    None => (end, false),
-                };
-                let mut format = section.format.clone();
-                if emoji {
-                    format.font_id.family = FontFamily::Name(EMOJI_FAMILY.into());
-                }
-                job.sections.push(egui::text::LayoutSection {
-                    leading_space: leading,
-                    byte_range: ByteIndex(start)..ByteIndex(next),
-                    format,
-                });
-                leading = 0.0;
-                start = next;
-            }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (job, enabled);
-    }
-}
-
 /// Resolve an explicit font preference without scanning the system's fonts on the UI thread.
 /// The bundled mono font covers initial frames and machines without the selected family.
 pub fn preferred(ctx: &Context, name: &str, size: f32) -> FontId {
@@ -378,26 +255,6 @@ fn headless_editor_fonts_cover_common_emoji() {
         assert!(ui.fonts_mut(|fonts| fonts.has_glyphs(&font, "😀👩💻🍕🌈")));
     });
     output.textures_delta.clear();
-}
-
-#[cfg(all(test, windows))]
-#[test]
-fn headless_emoji_font_keeps_complete_clusters_and_leaves_text_alone() {
-    let text = "café 1️⃣ 👩🏽‍💻";
-    let mut layout = egui::text::LayoutJob::simple_singleline(
-        text.to_owned(),
-        FontId::monospace(12.0),
-        egui::Color32::WHITE,
-    );
-    compose_emoji(&mut layout, true);
-    assert_eq!(layout.text, text);
-    let emoji: Vec<_> = layout
-        .sections
-        .iter()
-        .filter(|section| section.format.font_id.family == FontFamily::Name(EMOJI_FAMILY.into()))
-        .map(|section| &layout.text[section.byte_range.start.0..section.byte_range.end.0])
-        .collect();
-    assert_eq!(emoji, ["1️⃣", "👩🏽‍💻"]);
 }
 
 pub fn semibold(size: f32) -> FontId {

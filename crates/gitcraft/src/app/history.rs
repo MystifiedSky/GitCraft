@@ -348,29 +348,19 @@ impl App {
             ui.label(egui::RichText::new("Binary file").size(13.0).color(c.fg3));
             return;
         }
-        let ignore_ws = self.settings.flag("ignoreWhitespace", false);
-        let dark = c.dark;
-        match &cache.comparison {
-            Some((ws, cmp)) if *ws == ignore_ws && cache.compared_edits.is_none() && cache.hl.as_ref().is_some_and(|h| h.0 == dark) => {
-                let empty = (dark, Vec::new(), Vec::new());
-                let hl = cache.hl.as_ref().filter(|h| h.0 == dark).unwrap_or(&empty);
-                let split = self.settings.string("diffMode", "hunk") == "split";
-                let wrap = self.settings.flag("wordWrap", false);
-                let prefs = self.editor_prefs(ui.ctx());
-                let source = super::diff::ComparisonSource {
-                    texts: [v.old.as_deref().unwrap_or(""), v.new.as_deref().unwrap_or("")],
-                    unicode: cache.unicode.as_ref(),
-                };
-                super::diff::compare_view(ui, ui.scope_id().with(("hist_cmp", &key)), (cache.generation, ignore_ws), cmp, &prefs, split, wrap, hl, source, false, false, &mut r.diff_ui.jump, None);
-            }
-            _ => {
-                let wanted = (ignore_ws, None, dark);
-                if cache.comparing.is_none() {
-                    let (old, new, file) = (v.old.clone().unwrap_or_default(), v.new.clone().unwrap_or_default(), target.file.clone());
-                    later.push(Box::new(move |app| app.compare_later(tab, key, file, old, new, wanted)));
-                }
-            }
-        }
+        let prefs = self.editor_prefs(ui.ctx());
+        let shown = super::diff::Comparison {
+            file: &target.file,
+            old: v.old.as_deref().unwrap_or(""),
+            new: v.new.as_deref().unwrap_or(""),
+            generation: cache.generation,
+            editable: false,
+            split: self.settings.string("diffMode", "hunk") == "split",
+            wrap: self.settings.flag("wordWrap", false),
+            ignore_whitespace: self.settings.flag("ignoreWhitespace", false),
+            step: None,
+        };
+        super::diff::comparison(ui, &mut r.diff_ui, super::diff::Slot::History, shown, &prefs);
     }
 }
 

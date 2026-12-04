@@ -1211,10 +1211,6 @@ impl App {
     /// Something the open diff, conflict or comparison shows may have changed.
     pub(crate) fn diff_changed(&mut self, tab: u64) {
         self.diffs.retain(|k, _| k.0 != tab);
-        // Picked lines point into the diff just dropped; the new one may differ.
-        if let Some(r) = self.repo_mut(tab) {
-            r.diff_ui.picked = None;
-        }
     }
 
     /// Run a Git action in the background, after the ones already waiting for this repository.
@@ -1431,14 +1427,6 @@ impl App {
                 (DiffSource::Staged, Action::Unstage { paths }) if paths.contains(&target.file) => {
                     target.source = DiffSource::Unstaged;
                     target.untracked = r.view.as_ref().is_some_and(|view| view.data.status.unstaged.iter().any(|file| file.path == target.file && file.status == '?'));
-                }
-                (source, Action::Patch { file, op, hunk, lines, expected, .. })
-                    if target.file == *file && r.diff_ui.target.as_ref() == Some(target)
-                    && matches!((source, op),
-                        (DiffSource::Unstaged, gitcraft_core::files::PatchOp::Stage)
-                        | (DiffSource::Staged, gitcraft_core::files::PatchOp::Unstage)) =>
-                {
-                    r.diff_ui.patch_position = super::diff::patch_position(source, expected, *hunk, lines.as_deref());
                 }
                 _ => {}
             }

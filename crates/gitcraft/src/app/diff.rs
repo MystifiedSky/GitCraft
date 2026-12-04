@@ -5,55 +5,29 @@
 use super::widgets::Tip;
 use super::App;
 use super::ctxmenu::Later;
-use super::highlight::{self, Runs};
 use super::icons::{self, Icon};
 use super::repo::{DiffTarget, Loaded, RepoTab};
-use super::textdiff::{self, Comparison, Hunk, RowKind};
-use super::theme::{ACCENT, BAD, GOOD, p};
+use super::theme::{ACCENT, GOOD, p};
 use super::widgets::{self, Kind, REMOVED};
 use egui::{Align2, Color32, CornerRadius, FontId, Rect, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 use gitcraft_core::actions::Action;
 use gitcraft_core::files::{FileVersions, PatchOp};
 use gitcraft_core::git::{DiffLine, DiffLineKind, DiffSource, WORKDIR};
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, mpsc};
 
-mod clipboard;
-mod cursor_history;
-mod editing;
-mod editor_view;
-mod find;
-mod folding;
-mod preview_selection;
-mod split_view;
-pub(super) mod unicode_highlight;
+mod text_editor;
 
-pub use editor_view::EditorPrefs;
-use editor_view::{FileEditor, edit_comparison, editor_line_height, file_editor, split_ratio};
-use preview_selection::PreviewSelection;
+pub(super) use text_editor::{Comparison, Slot, comparison};
+use text_editor::{HunkPick, Hunks, hunks};
 
-const LINE: f32 = 19.0;
-const HUNK_HEAD: f32 = 28.0;
-const GUTTER: f32 = 44.0;
+
 
 /// A diff read for a tab.
 #[derive(Default)]
 pub struct DiffCache {
     /// Which read filled this entry: a read for an entry dropped since doesn't fill a new one.
     pub generation: u64,
-    /// The editor and its revision the comparison was made of (`None`: the file as read).
-    pub compared_edits: Option<(u64, u64)>,
     pub versions: Option<Loaded<FileVersions>>,
     pub lines: Option<Loaded<Vec<DiffLine>>>,
-    pub comparison: Option<(bool, Comparison)>,
-    pub hl: Option<(bool, Vec<Runs>, Vec<Runs>)>,
-    pub(super) unicode: Option<ComparisonUnicode>,
-    pub hunk_hl: Option<(bool, HashMap<(usize, usize), Runs>)>,
-    /// The single comparison in flight for this entry (whitespace, editor revision, dark).
-    /// If typing makes it stale, the next request uses the latest text.
-    pub comparing: Option<(bool, Option<(u64, u64)>, bool)>,
-    /// The hunk highlighting being worked out (dark).
-    pub highlighting: Option<bool>,
     images: Option<[Option<ImageSide>; 2]>,
 }
 
@@ -77,110 +51,17 @@ pub struct DiffUi {
     pub editing: bool,
     pub draft: Option<String>,
     pub token: Option<String>,
-    /// Picked lines: hunk, line indexes, the line a Shift+click range starts from.
-    pub picked: Option<(usize, Vec<usize>, usize)>,
-    /// A line in the unchanged side of a patch, used after rebuilding the hunk list.
-    pub(super) patch_position: Option<usize>,
-    pub jump: Option<f32>,
     pub allow_large: bool,
     pub saving: bool,
-    pub find: find::FileFind,
-    pub(super) find_original: bool,
-    pub(super) json_check: Option<(FileRevision, Option<String>)>,
-    pub(super) cursors: editing::Cursors,
-    pub(super) folds: folding::Folds,
-    pub(super) editor_positions: Option<Arc<folding::Positions>>,
-    pub(super) editor_cache: editor_view::EditorCache,
-    pub(super) comparison_change: Option<usize>,
+    /// The JSON syntax error of the draft, at the edit it was checked at.
+    pub(super) json_check: Option<(u64, Option<String>)>,
+    /// The rustext editors of the File view and of the comparisons.
+    pub(super) text: text_editor::TextViews,
     /// Counts edits in the editor, so a save or a comparison knows which text it was of.
     pub edits: u64,
     /// This view of the file (a run-wide id): a save or comparison from a view closed since
     /// changes nothing here.
     pub editor: u64,
-}
-
-pub(super) type ComparisonUnicode = [Arc<unicode_highlight::Report>; 2];
-type FileRevision = (u64, Option<u64>);
-type FileHighlightKey = (FileRevision, bool, bool);
-type FileRowsKey = (FileRevision, usize, u32, u64);
-const VIRTUAL_PREVIEW_THRESHOLD: usize = 512 * 1024;
-
-// At most one background parse per cache. Results for an earlier revision are never displayed.
-struct ParseCache<K, T> {
-    ready: Option<(K, Arc<T>)>,
-    pending: Option<(K, mpsc::Receiver<T>)>,
-}
-
-impl<K, T> Default for ParseCache<K, T> {
-    fn default() -> Self {
-        Self {
-            ready: None,
-            pending: None,
-        }
-    }
-}
-
-impl<K: Copy + Eq, T: Send + 'static> ParseCache<K, T> {
-    fn get(
-        &mut self,
-        ctx: &egui::Context,
-        key: K,
-        file: &str,
-        text: &str,
-        parse: impl FnOnce(&str, &str) -> T + Send + 'static,
-    ) -> Option<Arc<T>> {
-        if let Some((requested, pending)) = &self.pending {
-            match pending.try_recv() {
-                Ok(result) => {
-                    if *requested == key {
-                        self.ready = Some((key, Arc::new(result)));
-                    }
-                    self.pending = None;
-                }
-                Err(mpsc::TryRecvError::Disconnected) => self.pending = None,
-                Err(mpsc::TryRecvError::Empty) => {}
-            }
-        }
-        if let Some((_, value)) = self.ready.as_ref().filter(|(cached, _)| *cached == key) {
-            return Some(value.clone());
-        }
-        self.ready = None;
-        if text.len() <= VIRTUAL_PREVIEW_THRESHOLD {
-            let value = Arc::new(parse(file, text));
-            self.ready = Some((key, value.clone()));
-            return Some(value);
-        }
-        if self.pending.is_none() {
-            let (send, receive) = mpsc::channel();
-            let (file, text, ctx) = (file.to_owned(), text.to_owned(), ctx.clone());
-            self.pending = Some((key, receive));
-            std::thread::spawn(move || {
-                if send.send(parse(&file, &text)).is_ok() {
-                    ctx.request_repaint();
-                }
-            });
-        }
-        None
-    }
-}
-
-fn syntax_runs(
-    cache: &mut ParseCache<FileHighlightKey, Vec<Runs>>,
-    ctx: &egui::Context,
-    key: FileHighlightKey,
-    file: &str,
-    text: &str,
-) -> Option<Arc<Vec<Runs>>> {
-    let (_, dark, enabled) = key;
-    if !enabled {
-        cache.ready = None;
-        return None;
-    }
-    cache.get(ctx, key, file, text, move |file, text| highlight::whole(file, text, dark))
-}
-
-fn editor_id(editor: u64) -> egui::Id {
-    egui::Id::NULL.with(("file_editor", editor))
 }
 
 pub fn source_label(src: &DiffSource) -> String {
@@ -322,11 +203,9 @@ fn binary_file_details(ui: &mut Ui, tab: u64, target: &DiffTarget, file: &FileVe
 }
 
 impl App {
-    pub(super) fn file_editor_shortcut(&self, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
-        self.repo(self.active).is_some_and(|r| {
-            r.ui.diff.is_some() && (r.diff_ui.file_view || r.diff_ui.editing) && editing::shortcut(key, mods)
-                && ctx.memory(|memory| memory.has_focus(editor_id(r.diff_ui.editor)) || memory.has_focus(editor_id(r.diff_ui.editor).with("folded")))
-        })
+    /// The focused editor takes this key, so GitCraft's own shortcut doesn't run.
+    pub(super) fn file_editor_shortcut(&self, _ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers) -> bool {
+        self.repo(self.active).is_some_and(|r| r.ui.diff.is_some() && r.diff_ui.text.takes_key(key, mods))
     }
 
     pub(crate) fn open_file_find(&mut self, replace: bool) -> bool {
@@ -343,11 +222,7 @@ impl App {
             .and_then(|entry| entry.versions.as_ref())
             .is_some_and(|versions| matches!(versions, Loaded::Ready(v) if !v.binary && !v.too_large));
         if text_file && let Some(r) = self.repo_mut(tab) {
-            if replace {
-                r.diff_ui.find.show_replace();
-            } else {
-                r.diff_ui.find.show();
-            }
+            r.diff_ui.text.find(replace);
         }
         text_file
     }
@@ -381,35 +256,6 @@ impl App {
         entry.images = images;
         entry.versions = Some(Loaded::Ready(versions));
         entry.lines = lines.map(Loaded::Ready);
-    }
-
-    /// Compare and highlight the two texts off the UI thread. Only the active cache entry
-    /// accepts the result, and callers check the completed revision before showing it.
-    pub(super) fn compare_later(&mut self, tab: u64, key: String, file: String, old: String, new: String, wanted: (bool, Option<(u64, u64)>, bool)) {
-        let Some(e) = self.diffs.get_mut(&(tab, key.clone())).filter(|entry| entry.comparing.is_none()) else { return };
-        e.comparing = Some(wanted);
-        let generation = e.generation;
-        let old_unicode = e.unicode.as_ref().map(|reports| reports[0].clone());
-        let normalize_crlf = matches!(&e.versions, Some(Loaded::Ready(v)) if v.normalize_worktree_crlf);
-        self.spawn(move || {
-            let (ignore_ws, edits, dark) = wanted;
-            let cmp = textdiff::compare_worktree(&old, &new, ignore_ws, normalize_crlf);
-            let hl_old = highlight::whole(&file, &old, dark);
-            let hl_new = highlight::whole(&file, &new, dark);
-            let unicode = [
-                old_unicode.unwrap_or_else(|| Arc::new(unicode_highlight::Report::scan(&file, &old))),
-                Arc::new(if edits.is_none() { unicode_highlight::Report::scan(&file, &new) } else { unicode_highlight::Report::default() }),
-            ];
-            super::Msg::Apply(Box::new(move |app: &mut App| {
-                if let Some(e) = app.diffs.get_mut(&(tab, key)).filter(|e| e.generation == generation && e.comparing == Some(wanted)) {
-                    e.comparison = Some((ignore_ws, cmp));
-                    e.compared_edits = edits;
-                    e.hl = Some((dark, hl_old, hl_new));
-                    e.unicode = Some(unicode);
-                    e.comparing = None;
-                }
-            }))
-        });
     }
 
     /// Save the editor's text to the working-folder copy. Returns whether a save was started.
@@ -684,7 +530,7 @@ impl App {
         let counts = if mode == "hunk" {
             lines.map(|_| (removed, added))
         } else {
-            cache.and_then(|c| c.comparison.as_ref()).filter(|(ws, _)| *ws == ignore_ws).map(|(_, cmp)| (cmp.removed, cmp.added))
+            r.diff_ui.text.counts()
         };
         if let Some((removed, added)) = counts.filter(|_| !r.diff_ui.file_view && spare_metadata) {
             bar_ui.label(egui::RichText::new(format!("−{removed}")).size(11.5).color(REMOVED));
@@ -725,7 +571,6 @@ impl App {
                     let next = show_diff_controls && toggle(ui, Icon::ArrowDown, "Next change", false);
                     for (label, file_view) in [("File View", true), ("Diff View", false)] {
                         if ui.selectable_label(r.diff_ui.file_view == file_view, label).clicked() && r.diff_ui.file_view != file_view {
-                            r.diff_ui.find.source_changed();
                             r.diff_ui.file_view = file_view;
                         }
                     }
@@ -771,8 +616,8 @@ impl App {
                         if markdown && toggle(ui, Icon::FileText, if r.diff_ui.md_preview { "Show the Markdown code" } else { "Preview the Markdown" }, r.diff_ui.md_preview) {
                             r.diff_ui.md_preview = !r.diff_ui.md_preview;
                         }
-                        if v.is_some_and(|v| !v.binary && !v.too_large) && toggle(ui, Icon::Search, "Find in file", r.diff_ui.find.open) {
-                            r.diff_ui.find.show();
+                        if v.is_some_and(|v| !v.binary && !v.too_large) && toggle(ui, Icon::Search, "Find in file", r.diff_ui.text.find_open()) {
+                            r.diff_ui.text.find(false);
                         }
                     }
                     (next, prev)
@@ -797,11 +642,6 @@ impl App {
                         if widgets::button(ui, Kind::Primary, Some(Icon::Pencil), label, 22.0, true).tip("Edit the working-folder copy of this file").clicked() {
                             r.diff_ui.token = v.and_then(|v| v.new_token.clone());
                             r.diff_ui.editor = super::unique_id();
-                            r.diff_ui.cursors.clear();
-                            r.diff_ui.folds.unfold_all();
-                            r.diff_ui.editor_positions = None;
-                            r.diff_ui.find_original = false;
-                            r.diff_ui.find.source_changed();
                             r.diff_ui.editing = true;
                             r.diff_ui.file_view = true;
                         }
@@ -862,17 +702,7 @@ impl App {
         // Keys: Esc closes, S / U stage and unstage, Ctrl+S saves.
         let typing = ui.ctx().egui_wants_keyboard_input();
         if !super::dialog_open(ui.ctx()) && !popup_was_open && !egui::Popup::is_any_open(ui.ctx()) {
-            let (mut esc, s_key, u_key, save) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::S) && i.modifiers.is_none(), i.key_pressed(egui::Key::U) && i.modifiers.is_none(), i.key_pressed(egui::Key::S) && i.modifiers.command));
-            if esc && r.diff_ui.find.open && (r.diff_ui.file_view || mode != "hunk") {
-                ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-                r.diff_ui.find.open = false;
-                if r.diff_ui.editing {
-                    let id = editor_id(r.diff_ui.editor);
-                    let id = if r.diff_ui.editor_positions.is_some() { id.with("folded") } else { id };
-                    ui.memory_mut(|memory| memory.request_focus(id));
-                }
-                esc = false;
-            }
+            let (esc, s_key, u_key, save) = ui.input(|i| (i.key_pressed(egui::Key::Escape), i.key_pressed(egui::Key::S) && i.modifiers.is_none(), i.key_pressed(egui::Key::U) && i.modifiers.is_none(), i.key_pressed(egui::Key::S) && i.modifiers.command));
             if save && r.diff_ui.editing && r.diff_ui.draft.is_some() {
                 later.push(Box::new(move |app| {
                     app.save_draft(tab, false);
@@ -931,7 +761,6 @@ impl App {
             }
             return;
         }
-        let dark = c.dark;
         let editing = r.diff_ui.editing && can_edit_locked;
         let generation = cache.map_or(0, |entry| entry.generation);
         if r.diff_ui.file_view && r.diff_ui.md_preview && !editing && is_markdown(&target.file) {
@@ -947,1123 +776,102 @@ impl App {
         }
         if r.diff_ui.file_view {
             let prefs = self.editor_prefs(ui.ctx());
-            let file = FileEditor { file: &target.file, base: v.new.as_deref().or(v.old.as_deref()).unwrap_or(""),
-                generation, wrap, dark, prefs: &prefs, editable: editing, changed: &[], removed: &[], old_runs: &[], jump: None, scroll: None, spacers: false };
-            file_editor(ui, &mut r.diff_ui, file);
+            let base = v.new.as_deref().or(v.old.as_deref()).unwrap_or("");
+            text_editor::file_view(ui, &mut r.diff_ui, &target.file, base, generation, editing, wrap, &prefs);
             return;
         }
         if mode != "hunk" {
             if limited_hunk {
                 ui.label("This diff exceeded the hunk limit. Showing the full comparison with file-level actions.");
             }
-            let Some(cache) = cache else { return };
-            // The comparison is of the text shown: the edit in progress (by its revision) or the
-            // file as read, so an edit or Cancel compares again.
-            let edits = r.diff_ui.draft.is_some().then_some((r.diff_ui.editor, r.diff_ui.edits));
-            let comparison = match &cache.comparison {
-                Some((ws, cmp)) if *ws == ignore_ws && cache.compared_edits == edits && cache.hl.as_ref().is_some_and(|h| h.0 == dark) => Some(cmp),
-                _ => {
-                    let wanted = (ignore_ws, edits, dark);
-                    if cache.comparing.is_none() {
-                        let old = v.old.clone().unwrap_or_default();
-                        let new = r.diff_ui.draft.clone().unwrap_or_else(|| v.new.clone().unwrap_or_default());
-                        let (t, f) = (key.clone(), target.file.clone());
-                        later.push(Box::new(move |app| app.compare_later(tab, t, f, old, new, wanted)));
-                    }
-                    None
-                }
+            let prefs = self.editor_prefs(ui.ctx());
+            let step = if next { Some(true) } else if prev { Some(false) } else { None };
+            let shown = Comparison {
+                file: &target.file,
+                old: v.old.as_deref().unwrap_or(""),
+                new: v.new.as_deref().unwrap_or(""),
+                generation,
+                editable: editing,
+                split: mode == "split",
+                wrap,
+                ignore_whitespace: ignore_ws,
+                step,
             };
-            let empty = (dark, Vec::new(), Vec::new());
-            let hl = cache.hl.as_ref().filter(|h| h.0 == dark).unwrap_or(&empty);
-            let comparison_id = ui.scope_id().with(("cmp", &key));
-            if editing {
-                let prefs = self.editor_prefs(ui.ctx());
-                let file = FileEditor { file: &target.file, base: v.new.as_deref().unwrap_or(""),
-                    generation, wrap, dark, prefs: &prefs, editable: true, changed: &[], removed: &[], old_runs: &[], jump: None, scroll: None, spacers: false };
-                let previous = cache.comparison.as_ref().map(|(_, cmp)| cmp);
-                return edit_comparison(ui, comparison_id, mode, v.old.as_deref().unwrap_or(""), comparison, previous, hl, cache.unicode.as_ref().map(|reports| reports[0].as_ref()), file, &mut r.diff_ui, (next, prev));
-            }
-            if let Some(comparison) = comparison {
-                let prefs = self.editor_prefs(ui.ctx());
-                if r.diff_ui.find.open && v.old.is_some() && v.new.is_some() {
-                    ui.horizontal(|ui| {
-                        ui.add_space(8.0);
-                        let previous = r.diff_ui.find_original;
-                        ui.selectable_value(&mut r.diff_ui.find_original, false, "Find in Modified");
-                        ui.selectable_value(&mut r.diff_ui.find_original, true, "Find in Original");
-                        if previous != r.diff_ui.find_original {
-                            r.diff_ui.find.source_changed();
-                        }
-                    });
-                }
-                let original = v.new.is_none() || r.diff_ui.find_original && v.old.is_some();
-                let text = if original { v.old.as_deref() } else { v.new.as_deref() }.unwrap_or("");
-                let reveal = r.diff_ui.find.bar(ui, text, (generation, None));
-                let search = r.diff_ui.find.hit().map(|hit| ComparisonSearch { hit, original, reveal });
-                let input = ComparisonSource {
-                    texts: [v.old.as_deref().unwrap_or(""), v.new.as_deref().unwrap_or("")],
-                    unicode: cache.unicode.as_ref(),
-                };
-                return compare_view(ui, comparison_id, (generation, ignore_ws), comparison, &prefs, mode == "split", wrap, hl, input, next, prev, &mut r.diff_ui.jump, search);
-            }
-            return note(ui, "Comparing…", false);
+            return comparison(ui, &mut r.diff_ui, Slot::Diff, shown, &prefs);
         }
         let Some(lines) = lines else { return note(ui, "Loading diff…", false) };
         if lines.is_empty() {
-            r.diff_ui.patch_position = None;
             return note(ui, "No text changes to show.", false);
         }
         let actions = (can_stage || can_unstage || matches!(target.source, DiffSource::Commit(_))) && !ignore_ws;
-        let hunk_hl = cache.and_then(|c| c.hunk_hl.as_ref()).filter(|h| h.0 == dark).map(|h| &h.1);
-        if hunk_hl.is_none() && cache.is_some_and(|c| c.highlighting != Some(dark)) && highlight::syntax_for(&target.file).is_some() {
-            // Seed multiline state from the text before each hunk, within the preview limit.
-            let seed = |text: Option<&str>| text.filter(|t| t.len() <= VIRTUAL_PREVIEW_THRESHOLD).unwrap_or("").to_owned();
-            let (old_seed, new_seed) = (seed(v.old.as_deref()), seed(v.new.as_deref()));
-            let (l, f, k) = (lines.clone(), target.file.clone(), key.clone());
-            later.push(Box::new(move |app| {
-                let Some(e) = app.diffs.get_mut(&(tab, k.clone())) else { return };
-                e.highlighting = Some(dark);
-                let generation = e.generation;
-                app.spawn(move || {
-                    let hl = hunk_highlights(&f, &l, &old_seed, &new_seed, dark);
-                    super::Msg::Apply(Box::new(move |app: &mut App| {
-                        if let Some(e) = app.diffs.get_mut(&(tab, k)).filter(|e| e.generation == generation && e.highlighting == Some(dark)) {
-                            e.hunk_hl = Some((dark, hl));
-                            e.highlighting = None;
-                        }
-                    }))
-                });
-            }));
-        }
-        self.hunk_view(ui, tab, r, target, generation, lines, hunk_hl, actions, wrap, next, prev, later);
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn hunk_view(&self, ui: &mut Ui, tab: u64, r: &mut RepoTab, target: &DiffTarget, generation: u64, lines: &[DiffLine], hl: Option<&HashMap<(usize, usize), Runs>>, actions: bool, wrap: bool, next: bool, prev: bool, later: &mut Vec<Later>) {
-        let c = p();
-        let (pre, hunks) = textdiff::split_hunks(lines);
-        let pairs: Vec<HashMap<usize, usize>> = hunks.iter().map(|h| textdiff::replacement_lines(&h.lines)).collect();
-        let font = FontId::monospace(12.0);
-        let compose_emoji = super::fonts::use_emoji_font(ui.ctx());
-        let id = ui.scope_id().with(("hunks", &r.diff_ui.key));
-        let wrap_width = wrap.then(|| (ui.available_width() - GUTTER * 2.0 - 30.0).max(1.0));
-        let measurement = wrap_width.map(|width| {
-            let key = id.with("wrapped_hunk_rows");
-            let revision = id.with((generation, width.to_bits(), ui.pixels_per_point().to_bits(), compose_emoji));
-            let cached = ui.data_mut(|data| data.get_temp::<(egui::Id, Arc<Vec<Vec<f32>>>)>(key));
-            cached.filter(|(old, _)| *old == revision).map(|(_, tops)| tops).unwrap_or_else(|| {
-                let tops = Arc::new(hunks.iter().map(|hunk| hunk_row_tops(ui, &hunk.lines, &font, width, compose_emoji)).collect::<Vec<_>>());
-                ui.data_mut(|data| data.insert_temp(key, (revision, tops.clone())));
-                tops
-            })
-        });
-        // Header, measured logical rows, and the gap to the next hunk.
-        let row_bottom = |hi: usize| measurement.as_ref().map_or(hunks[hi].lines.len() as f32 * LINE, |tops| {
-            tops[hi].last().copied().unwrap_or(0.0)
-        });
-        let mut tops: Vec<f32> = Vec::with_capacity(hunks.len());
-        let mut y = pre.len() as f32 * 26.0;
-        for hi in 0..hunks.len() {
-            tops.push(y);
-            y += HUNK_HEAD + row_bottom(hi) + 8.0;
-        }
-        let total = y;
-        let scroll_key = id.with("hunk_scroll_position");
-        let cur = ui.data_mut(|data| data.get_temp::<f32>(scroll_key)).unwrap_or(0.0);
-        let mut scroll = egui::ScrollArea::both().id_salt("hunk_scroll").auto_shrink([false, false]).content_margin(0);
-        if next {
-            if let Some(t) = tops.iter().find(|t| **t > cur + 4.0) {
-                scroll = scroll.vertical_scroll_offset(*t);
-            }
-        } else if prev && let Some(t) = tops.iter().rev().find(|t| **t < cur - 8.0) {
-            scroll = scroll.vertical_scroll_offset(*t);
-        } else if let Some(position) = r.diff_ui.patch_position.take()
-            && let Some(index) = nearest_patch_hunk(&hunks, &target.source, position)
-        {
-            scroll = scroll.vertical_scroll_offset(tops[index]);
-        }
-        let mut run: Option<(PatchOp, usize, Option<Vec<usize>>)> = None;
-        let mut stash: Option<(usize, Option<Vec<usize>>)> = None;
-        let mut revert: Option<(usize, Option<Vec<usize>>)> = None;
-        let mut pick: Option<(usize, usize, bool)> = None;
-        let picked = r.diff_ui.picked.clone();
-        let longest = lines.iter().map(|l| l.text.len()).max().unwrap_or(0) as f32 * 7.3 + 140.0;
-        let output = ui.push_id(id, |ui| {
-            scroll.show_viewport(ui, |ui, viewport| {
-                let width = if wrap { ui.available_width() } else { longest.max(ui.available_width()) };
-                let (_, _) = ui.allocate_exact_size(vec2(width, total.max(viewport.height())), Sense::hover());
-                let origin = ui.min_rect().min;
-                let painter = ui.painter().clone();
-                for (i, l) in pre.iter().enumerate() {
-                    painter.text(origin + vec2(12.0, i as f32 * 26.0 + 13.0), Align2::LEFT_CENTER, &l.text, FontId::proportional(12.5), c.fg3);
-                }
-                for (hi, h) in hunks.iter().enumerate() {
-                    let top = tops[hi];
-                    let bottom = top + HUNK_HEAD + row_bottom(hi);
-                    if bottom < viewport.top() || top > viewport.bottom() {
-                        continue;
-                    }
-                    let mine: Vec<usize> = picked.as_ref().filter(|p| p.0 == hi).map(|p| p.1.clone()).unwrap_or_default();
-                    let n = mine.len();
-                    let lines_arg = (n > 0).then(|| mine.clone());
-                    // The header stays at the top while its hunk scrolls under it.
-                    let head_y = top.max(viewport.top().min(bottom - HUNK_HEAD));
-                    let head = Rect::from_min_size(origin + vec2(viewport.left(), head_y), vec2(viewport.width(), HUNK_HEAD));
-                    // Lines.
-                    let body_top = top + HUNK_HEAD;
-                    let measured = measurement.as_ref().map(|tops| &tops[hi]);
-                    let screen_top = viewport.top() - body_top;
-                    let screen_bottom = viewport.bottom() - body_top;
-                    let onscreen = if let Some(tops) = measured {
-                        visible_rows(tops, screen_top, screen_bottom)
-                    } else {
-                        let start = ((screen_top / LINE).floor() as usize).min(h.lines.len());
-                        let end = ((screen_bottom / LINE).ceil() as usize).min(h.lines.len());
-                        start..end.max(start)
-                    };
-                    let row_top = |li: usize| measured.map_or(li as f32 * LINE, |tops| tops[li]);
-                    for li in onscreen {
-                        let l = &h.lines[li];
-                        let y = row_top(li);
-                        let row = Rect::from_min_size(origin + vec2(0.0, body_top + y), vec2(width, row_top(li + 1) - y));
-                        let change = matches!(l.kind, DiffLineKind::Added | DiffLineKind::Removed);
-                        let on = mine.contains(&li);
-                        let bg = match l.kind {
-                            DiffLineKind::Added => GOOD.gamma_multiply(0.2),
-                            DiffLineKind::Removed => BAD.gamma_multiply(0.2),
-                            _ => Color32::TRANSPARENT,
-                        };
-                        painter.rect_filled(row, CornerRadius::ZERO, bg);
-                        let resp = ui.interact(row, ui.scope_id().with(("hl", hi, li)), if change && actions { Sense::click() } else { Sense::hover() });
-                        if on {
-                            painter.rect(row, CornerRadius::ZERO, ACCENT.gamma_multiply(0.25), Stroke::new(1.0, ACCENT), StrokeKind::Inside);
-                        } else if change && actions && resp.hovered() {
-                            painter.rect_filled(row, CornerRadius::ZERO, c.white(0.06));
-                        }
-                        if resp.clicked() {
-                            pick = Some((hi, li, ui.input(|i| i.modifiers.shift)));
-                        }
-                        let num = |n: Option<usize>| n.map(|n| n.to_string()).unwrap_or_default();
-                        painter.text(pos2(row.left() + GUTTER - 8.0, row.top() + LINE / 2.0), Align2::RIGHT_CENTER, num(l.old_no), font.clone(), c.fg3);
-                        painter.text(pos2(row.left() + GUTTER * 2.0 - 8.0, row.top() + LINE / 2.0), Align2::RIGHT_CENTER, num(l.new_no), font.clone(), c.fg3);
-                        painter.line_segment([pos2(row.left() + GUTTER * 2.0, row.top()), pos2(row.left() + GUTTER * 2.0, row.bottom())], Stroke::new(1.0, c.white(0.05)));
-                        let sign = match l.kind {
-                            DiffLineKind::Added => "+",
-                            DiffLineKind::Removed => "-",
-                            _ => " ",
-                        };
-                        painter.text(pos2(row.left() + GUTTER * 2.0 + 8.0, row.top() + LINE / 2.0), Align2::LEFT_CENTER, sign, font.clone(), c.fg3);
-                        let marks: Vec<(std::ops::Range<usize>, Color32)> = pairs[hi].get(&li).and_then(|o| textdiff::changed_words(&l.text, &h.lines[*o].text)).map(|m| m.into_iter().map(|r| (r, if l.kind == DiffLineKind::Added { GOOD.gamma_multiply(0.45) } else { BAD.gamma_multiply(0.45) })).collect()).unwrap_or_default();
-                        let base = if l.kind == DiffLineKind::Meta { c.fg3 } else { c.white(0.85) };
-                        let mut job = highlight::job(&l.text, hl.and_then(|h| h.get(&(hi, li))), base, font.clone(), &marks);
-                        layout_hunk_line(&mut job, wrap_width, compose_emoji);
-                        let g = ui.painter().layout_job(job);
-                        let text_top = if wrap { row.top() } else { row.center().y - g.size().y / 2.0 };
-                        painter.with_clip_rect(row.intersect(ui.clip_rect())).galley(
-                            pos2(row.left() + GUTTER * 2.0 + 20.0, text_top), g, c.fg,
-                        );
-                    }
-                    // Header (drawn after the lines so it covers them).
-                    painter.rect_filled(head, CornerRadius::ZERO, c.panel2);
-                    painter.line_segment([head.left_top(), head.right_top()], Stroke::new(1.0, c.white(0.05)));
-                    painter.line_segment([head.left_bottom(), head.right_bottom()], Stroke::new(1.0, c.white(0.05)));
-                    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(head.shrink2(vec2(12.0, 0.0))).layout(egui::Layout::right_to_left(egui::Align::Center)));
-                    bar.spacing_mut().item_spacing.x = 6.0;
-                    let plural = |n: usize| if n == 1 { "" } else { "s" };
-                    if actions {
-                        match &target.source {
-                            DiffSource::Unstaged => {
-                                let stage = if n > 0 { format!("Stage {n} Line{}", plural(n)) } else { "Stage Hunk".into() };
-                                if widgets::button(&mut bar, Kind::Success, None, &stage, 20.0, true).clicked() {
-                                    run = Some((PatchOp::Stage, hi, lines_arg.clone()));
-                                }
-                                let discard = if n > 0 { format!("Discard {n} Line{}", plural(n)) } else { "Discard Hunk".into() };
-                                if widgets::button(&mut bar, Kind::Danger, None, &discard, 20.0, true).clicked() {
-                                    run = Some((PatchOp::Discard, hi, lines_arg.clone()));
-                                }
-                                if !target.untracked && widgets::button(&mut bar, Kind::Default, None, if n > 0 { "Stash Selected Lines" } else { "Stash Hunk" }, 20.0, true).clicked() {
-                                    stash = Some((hi, lines_arg.clone()));
-                                }
-                            }
-                            DiffSource::Staged => {
-                                let unstage = if n > 0 { format!("Unstage {n} Line{}", plural(n)) } else { "Unstage Hunk".into() };
-                                if widgets::button(&mut bar, Kind::Danger, None, &unstage, 20.0, true).clicked() {
-                                    run = Some((PatchOp::Unstage, hi, lines_arg.clone()));
-                                }
-                            }
-                            DiffSource::Commit(_) => {
-                                let label = if n > 0 { format!("Revert {n} Line{} in Working Tree", plural(n)) } else { "Revert Hunk in Working Tree".into() };
-                                if widgets::button(&mut bar, Kind::Default, None, &label, 20.0, true).tip("Apply the inverse of this hunk to your working directory").clicked() {
-                                    revert = Some((hi, lines_arg.clone()));
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    let room = bar.available_width();
-                    let g = widgets::fit(ui, &h.header, FontId::monospace(11.5), c.fg2, room);
-                    painter.galley(pos2(head.left() + 12.0, head.center().y - g.size().y / 2.0), g, c.fg2);
-                }
-            })
-        }).inner;
-        ui.data_mut(|data| data.insert_temp(scroll_key, output.state.clamped_offset().y));
-        // Line picking: a click picks or drops a line, Shift+click a range from the last one.
-        if let Some((hi, li, shift)) = pick {
-            let h: &Hunk = &hunks[hi];
-            r.diff_ui.picked = match r.diff_ui.picked.take() {
-                Some((ph, mut ls, anchor)) if ph == hi => {
-                    if shift {
-                        let (a, b) = (anchor.min(li), anchor.max(li));
-                        Some((hi, (a..=b).filter(|k| matches!(h.lines[*k].kind, DiffLineKind::Added | DiffLineKind::Removed)).collect(), anchor))
-                    } else {
-                        if let Some(pos) = ls.iter().position(|x| *x == li) {
-                            ls.remove(pos);
-                        } else {
-                            ls.push(li);
-                        }
-                        (!ls.is_empty()).then_some((hi, ls, li))
-                    }
-                }
-                _ => Some((hi, vec![li], li)),
-            };
-        }
+        let (hunk_actions, line_action): HunkActions = match &target.source {
+            _ if !actions => (&[], |_, _| String::new()),
+            DiffSource::Unstaged if target.untracked => (&["Stage Hunk", "Discard Hunk"], unstaged_lines),
+            DiffSource::Unstaged => (&["Stage Hunk", "Discard Hunk", "Stash Hunk"], unstaged_lines),
+            DiffSource::Staged => (&["Unstage Hunk"], |_, n| format!("Unstage {n} Line{}", plural(n))),
+            DiffSource::Commit(_) => (&["Revert Hunk in Working Tree"], |_, n| format!("Revert {n} Line{} in Working Tree", plural(n))),
+            _ => (&[], |_, _| String::new()),
+        };
+        let prefs = self.editor_prefs(ui.ctx());
+        let shown = Hunks {
+            file: &target.file,
+            old: v.old.as_deref().unwrap_or(""),
+            new: v.new.as_deref().unwrap_or(""),
+            lines,
+            generation,
+            wrap,
+            ignore_whitespace: ignore_ws,
+            step: if next { Some(true) } else if prev { Some(false) } else { None },
+            hunk_actions,
+            line_action: &line_action,
+        };
+        let Some(HunkPick { action, hunk, lines: picked }) = hunks(ui, &mut r.diff_ui, shown, &prefs) else { return };
         let expected = lines.to_vec();
-        if let Some((op, hunk, picked_lines)) = run {
-            r.diff_ui.picked = None;
-            let action = Action::Patch { file: target.file.clone(), untracked: target.untracked, op: op.clone(), hunk, lines: picked_lines.clone(), expected };
-            if op == PatchOp::Discard {
-                let title = match &picked_lines {
-                    Some(l) => format!("Discard {} line{}?", l.len(), if l.len() == 1 { "" } else { "s" }),
-                    None => "Discard this hunk?".into(),
-                };
-                later.push(Box::new(move |app| app.confirm_act(tab, &title, "These changes are removed from the working folder. You can bring them back with Undo.", "Discard", action)));
-            } else {
+        let (file, untracked) = (target.file.clone(), target.untracked);
+        match (&target.source, action) {
+            (DiffSource::Unstaged, 0) => {
+                let action = Action::Patch { file, untracked, op: PatchOp::Stage, hunk, lines: picked, expected };
                 later.push(Box::new(move |app| app.act_quiet(tab, action, true)));
             }
-        } else if let Some((hunk, picked_lines)) = stash {
-            r.diff_ui.picked = None;
-            let action = Action::StashHunk { file: target.file.clone(), hunk, lines: picked_lines, expected };
-            later.push(Box::new(move |app| app.act(tab, action)));
-        } else if let Some((hunk, picked_lines)) = revert
-            && let DiffSource::Commit(sha) = &target.source
-        {
-            r.diff_ui.picked = None;
-            let action = Action::RevertHunk { sha: sha.clone(), parent: target.parent.clone(), file: target.file.clone(), hunk, lines: picked_lines };
-            later.push(Box::new(move |app| app.act(tab, action)));
-        }
-    }
-}
-
-// The worktree stays fixed while staging, and HEAD stays fixed while unstaging.
-fn patch_line(line: &DiffLine, source: &DiffSource) -> Option<usize> {
-    if *source == DiffSource::Staged { line.old_no } else { line.new_no }
-}
-
-pub(super) fn patch_position(source: &DiffSource, expected: &[DiffLine], hunk: usize, picked: Option<&[usize]>) -> Option<usize> {
-    let (_, hunks) = textdiff::split_hunks(expected);
-    let lines = &hunks.get(hunk)?.lines;
-    let position = picked.and_then(|indices| {
-        indices.iter().filter_map(|&i| lines.get(i).and_then(|line| patch_line(line, source))).min()
-    });
-    position.or_else(|| lines.iter().filter(|line| matches!(line.kind, DiffLineKind::Added | DiffLineKind::Removed))
-        .find_map(|line| patch_line(line, source)))
-        .or_else(|| lines.iter().find_map(|line| patch_line(line, source)))
-}
-
-fn nearest_patch_hunk(hunks: &[Hunk], source: &DiffSource, position: usize) -> Option<usize> {
-    hunks.iter().enumerate().filter_map(|(index, hunk)| {
-        let distance = hunk.lines.iter()
-            .filter_map(|line| patch_line(line, source))
-            .map(|line| line.abs_diff(position))
-            .min()?;
-        Some((distance, index))
-    }).min().map(|(_, index)| index)
-}
-
-#[cfg(test)]
-#[test]
-fn partial_patch_uses_the_side_whose_lines_did_not_move() {
-    let line = |kind, old_no, new_no| DiffLine { kind, old_no, new_no, text: String::new() };
-    let original = vec![
-        line(DiffLineKind::Hunk, None, None),
-        line(DiffLineKind::Context, Some(200), Some(100)),
-        line(DiffLineKind::Removed, Some(201), None),
-        line(DiffLineKind::Added, None, Some(101)),
-    ];
-    let remaining = [
-        Hunk { header: String::new(), lines: vec![line(DiffLineKind::Context, Some(198), Some(19))] },
-        Hunk { header: String::new(), lines: vec![line(DiffLineKind::Context, Some(520), Some(105))] },
-    ];
-    let staged = patch_position(&DiffSource::Staged, &original, 0, Some(&[1])).unwrap();
-    let unstaged = patch_position(&DiffSource::Unstaged, &original, 0, Some(&[2])).unwrap();
-    assert_eq!((staged, unstaged), (201, 101));
-    assert_eq!(nearest_patch_hunk(&remaining, &DiffSource::Staged, staged), Some(0));
-    assert_eq!(nearest_patch_hunk(&remaining, &DiffSource::Unstaged, unstaged), Some(1));
-}
-
-#[cfg(test)]
-#[test]
-fn hunk_highlights_seed_multiline_comments() {
-    let line = |kind: DiffLineKind, old_no: Option<usize>, new_no: Option<usize>, text: &str| DiffLine { kind, old_no, new_no, text: text.into() };
-    let old = "/* start\nstill open\ncloses here */\nlet a = 1;\n";
-    let new = "/* start\nstill open\ncloses here */\nlet a = 2;\n";
-    let lines = vec![
-        line(DiffLineKind::Hunk, None, None, "@@ -3,2 +3,2 @@"),
-        line(DiffLineKind::Context, Some(3), Some(3), "closes here */"),
-        line(DiffLineKind::Removed, Some(4), None, "let a = 1;"),
-        line(DiffLineKind::Added, None, Some(4), "let a = 2;"),
-    ];
-    let hl = hunk_highlights("a.rs", &lines, old, new, true);
-    let comment = Color32::from_rgb(0x6a, 0x99, 0x55);
-    assert_eq!(hl[&(0, 0)].first().map(|(color, _)| *color), Some(comment), "the hunk starts inside a block comment");
-    assert_ne!(hl[&(0, 1)].first().map(|(color, _)| *color), Some(comment), "the comment closes before the change");
-}
-
-/// Colours for the hunk view: old and new lines each carry their own state through a hunk, seeded
-/// from the full texts so multiline constructs that start before a hunk keep their scope.
-fn hunk_highlights(file: &str, lines: &[DiffLine], old_text: &str, new_text: &str, dark: bool) -> HashMap<(usize, usize), Runs> {
-    let mut out = HashMap::new();
-    let Some(syntax) = highlight::syntax_for(file) else { return out };
-    if lines.len() > highlight::LINE_LIMIT {
-        return out;
-    }
-    let (_, hunks) = textdiff::split_hunks(lines);
-    let (mut old, mut new) = (highlight::Lines::new(syntax, dark), highlight::Lines::new(syntax, dark));
-    let (mut old_cursor, mut new_cursor) = (0usize, 0usize);
-    for (hi, h) in hunks.iter().enumerate() {
-        let start = |side: fn(&DiffLine) -> Option<usize>| h.lines.iter().filter_map(side).min();
-        if let Some(start) = start(|l| l.old_no) {
-            let to = start.saturating_sub(1);
-            old.advance(old_text, old_cursor, to);
-            old_cursor = old_cursor.max(to);
-        }
-        if let Some(start) = start(|l| l.new_no) {
-            let to = start.saturating_sub(1);
-            new.advance(new_text, new_cursor, to);
-            new_cursor = new_cursor.max(to);
-        }
-        for (li, l) in h.lines.iter().enumerate() {
-            let runs = match l.kind {
-                DiffLineKind::Added => new.line(&l.text),
-                DiffLineKind::Removed => old.line(&l.text),
-                DiffLineKind::Context => {
-                    let _ = old.line(&l.text);
-                    new.line(&l.text)
-                }
-                _ => continue,
-            };
-            out.insert((hi, li), runs);
-        }
-        old_cursor = h.lines.iter().filter_map(|l| l.old_no).max().map_or(old_cursor, |last| old_cursor.max(last));
-        new_cursor = h.lines.iter().filter_map(|l| l.new_no).max().map_or(new_cursor, |last| new_cursor.max(last));
-    }
-    out
-}
-
-fn layout_hunk_line(job: &mut egui::text::LayoutJob, wrap_width: Option<f32>, compose_emoji: bool) {
-    if let Some(width) = wrap_width {
-        job.wrap.max_width = width;
-        job.wrap.max_rows = usize::MAX;
-        job.wrap.break_anywhere = true;
-        job.first_row_min_height = LINE;
-        for section in &mut job.sections {
-            section.format.line_height = Some(LINE);
-        }
-    }
-    super::fonts::compose_emoji(job, compose_emoji);
-}
-
-fn hunk_row_tops(ui: &Ui, lines: &[DiffLine], font: &FontId, width: f32, compose_emoji: bool) -> Vec<f32> {
-    let mut tops = Vec::with_capacity(lines.len() + 1);
-    tops.push(0.0);
-    for line in lines {
-        let mut job = egui::text::LayoutJob::simple_singleline(line.text.clone(), font.clone(), Color32::WHITE);
-        layout_hunk_line(&mut job, Some(width), compose_emoji);
-        let height = ui.fonts_mut(|fonts| fonts.layout_job(job).size().y).max(LINE);
-        tops.push(tops.last().copied().unwrap_or(0.0) + height);
-    }
-    tops
-}
-
-#[cfg(test)]
-#[test]
-fn headless_wrapped_hunks_reserve_height_for_each_logical_diff_line() {
-    let ctx = egui::Context::default();
-    let lines = ["First line is deliberately wide.".repeat(12), "Second line".into()]
-        .map(|text| DiffLine { kind: DiffLineKind::Added, old_no: None, new_no: None, text });
-    let mut outcome = ctx.run_ui(egui::RawInput::default(), |ui| {
-        let tops = hunk_row_tops(ui, &lines, &FontId::monospace(12.0), 120.0, false);
-        assert!(tops[1] > 3.0 * LINE);
-        assert_eq!(tops[2] - tops[1], LINE);
-        assert_eq!(visible_rows(&tops, tops[1], tops[2]), 1..2);
-    });
-    outcome.textures_delta.clear();
-}
-
-/// How many screen lines `text` takes when lines break after `columns` characters (tabs count
-/// as four).
-fn wrapped_lines(text: &str, columns: usize) -> usize {
-    let width: usize = text.chars().map(|ch| if ch == '\t' { 4 } else { 1 }).sum();
-    width.div_ceil(columns.max(1)).max(1)
-}
-
-/// Where each row starts, and the total height at the end, for rows of `lines(row)` screen lines.
-#[cfg(test)]
-fn row_tops(rows: usize, lines: impl Fn(usize) -> usize) -> Vec<f32> {
-    sized_row_tops(rows, LINE, lines)
-}
-
-fn sized_row_tops(rows: usize, height: f32, mut lines: impl FnMut(usize) -> usize) -> Vec<f32> {
-    let mut tops = Vec::with_capacity(rows + 1);
-    let mut y = 0.0;
-    tops.push(y);
-    for row in 0..rows {
-        y += lines(row) as f32 * height;
-        tops.push(y);
-    }
-    tops
-}
-
-/// The rows between `top` and `bottom`, from the row tops.
-fn visible_rows(tops: &[f32], top: f32, bottom: f32) -> std::ops::Range<usize> {
-    let rows = tops.len().saturating_sub(1);
-    let first = tops.partition_point(|t| *t <= top).saturating_sub(1).min(rows);
-    let last = (tops.partition_point(|t| *t < bottom)).min(rows);
-    first..last.max(first)
-}
-
-/// The monospace character width, for wrapping.
-fn char_width(ui: &Ui, font: &FontId) -> f32 {
-    ui.fonts_mut(|f| f.glyph_width(font, 'M')).max(1.0)
-}
-
-/// The whole file compared, inline (one column) or split (old left, new right). With `wrap`,
-/// long lines continue on the next screen lines instead of scrolling sideways.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn compare_view(ui: &mut Ui, id: egui::Id, revision: (u64, bool), cmp: &Comparison, prefs: &EditorPrefs, split: bool, wrap: bool, hl: &(bool, Vec<Runs>, Vec<Runs>), source: ComparisonSource<'_>, next: bool, prev: bool, jump: &mut Option<f32>, search: Option<ComparisonSearch<'_>>) {
-    let c = p();
-    let compose_emoji = super::fonts::use_emoji_font(ui.ctx());
-    let font = &prefs.font;
-    let height = editor_line_height(font);
-    let gutter = if prefs.numbers { GUTTER } else { 0.0 };
-    let rows = if split { cmp.split.len() } else { cmp.rows.len() };
-    let line_text = |old: bool, i: usize| if old { cmp.old.get(i).map(String::as_str).unwrap_or("") } else { cmp.new.get(i).map(String::as_str).unwrap_or("") };
-    // Row tops, worked out again only when the width or the comparison changes.
-    let cw = char_width(ui, font);
-    let unicode = source.unicode;
-    if unicode.is_some_and(|reports| reports.iter().any(|report| report.more)) {
-        unicode_highlight::caption(ui);
-    }
-    let body = ui.available_rect_before_wrap();
-    let (body, overview) = if split { split_view::reserve_ruler(body) } else { (body, Rect::NOTHING) };
-    let full = body.width();
-    let ratio = if split { split_ratio(ui, id, body) } else { 0.5 };
-    let columns = |width: f32| ((width - gutter - 14.0).max(cw * 10.0) / cw).floor() as usize;
-    let full_cols = columns(full);
-    let left_cols = columns(full * ratio);
-    let right_cols = columns(full * (1.0 - ratio));
-    let tops_id = id.with("comparison_tops");
-    let geometry = id.with((revision, split, wrap, full_cols, left_cols, right_cols, height.to_bits()));
-    let cached = ui.data_mut(|d| d.get_temp::<(egui::Id, Arc<Vec<f32>>)>(tops_id));
-    let tops = cached.filter(|(key, _)| *key == geometry).map(|(_, tops)| tops).unwrap_or_else(|| {
-        let tops = if !wrap {
-            sized_row_tops(rows, height, |_| 1)
-        } else if split {
-            sized_row_tops(rows, height, |r| {
-                let s = &cmp.split[r];
-                let l = s.left.map_or(1, |i| wrapped_lines(line_text(true, i), left_cols));
-                let rt = s.right.map_or(1, |i| wrapped_lines(line_text(false, i), right_cols));
-                l.max(rt)
-            })
-        } else {
-            sized_row_tops(rows, height, |r| {
-                let rw = &cmp.rows[r];
-                let (no, old) = if rw.kind == RowKind::Removed { (rw.old, true) } else { (rw.new, false) };
-                no.map_or(1, |i| wrapped_lines(line_text(old, i), full_cols))
-            })
-        };
-        let tops = std::sync::Arc::new(tops);
-        ui.data_mut(|d| d.insert_temp(tops_id, (geometry, tops.clone())));
-        tops
-    });
-    let total = tops.last().copied().unwrap_or(0.0);
-    let changes = if split { &cmp.split_changes } else { &cmp.changes };
-    let scroll_key = id.with("comparison_scroll");
-    let cur = ui.data_mut(|data| data.get_temp::<split_view::Scroll>(scroll_key)).unwrap_or_default().top;
-    let overview_key = id.with("overview_jump");
-    let overview_jump = ui.data_mut(|data| data.remove_temp::<f32>(overview_key)).filter(|_| split);
-    let mut scroll = egui::ScrollArea::both().id_salt("cmp_scroll").auto_shrink([false, false]).content_margin(0);
-    let view_h = body.height();
-    let scroll_mark = cur + view_h / 3.0;
-    let target = if next {
-        changes.get(changes.partition_point(|&row| tops[row] <= scroll_mark + 4.0))
-    } else if prev {
-        changes.partition_point(|&row| tops[row] < scroll_mark - 8.0).checked_sub(1).and_then(|index| changes.get(index))
-    } else {
-        None
-    }.map(|&row| tops[row]);
-    let match_top = search.as_ref().filter(|search| search.reveal)
-        .and_then(|search| comparison_line(cmp, split, search.original, search.hit.line))
-        .and_then(|row| tops.get(row)).copied();
-    if let Some(t) = overview_jump.or_else(|| match_top.or(target).or(jump.take()).map(|t| (t - view_h / 3.0).max(0.0))) {
-        scroll = scroll.vertical_scroll_offset(t);
-    }
-    let longest = cmp.longest.map(|width| width as f32 * cw + gutter + 20.0);
-    let old_hl = &hl.1;
-    let new_hl = &hl.2;
-    let mut comparison_ui = ui.new_child(egui::UiBuilder::new().id_salt(id).max_rect(body));
-    comparison_ui.set_clip_rect(ui.clip_rect().intersect(body));
-    let output = scroll.show_viewport(&mut comparison_ui, |ui, viewport| {
-        let full = ui.available_width();
-        let pane_widths = [viewport.width() * ratio, viewport.width() * (1.0 - ratio)];
-        let extra = [0, 1].map(|side| (longest[side] - pane_widths[side]).max(0.0));
-        let width = if wrap { full } else if split { full + extra[0].max(extra[1]) } else { longest[0].max(longest[1]).max(full) };
-        let (_, _) = ui.allocate_exact_size(vec2(width, total.max(viewport.height())), Sense::hover());
-        let origin = ui.min_rect().min;
-        // Horizontal panning moves the text within each pane. Both panes and the divider
-        // remain visible even when one version has a very long line.
-        let split_x = origin.x + viewport.left();
-        let half = viewport.width() * ratio;
-        let painter = ui.painter().clone();
-        let selection_revision = (revision.0, None);
-        let indices = [0, 1].map(|side| cached_file_lines(ui, id.with(("comparison_index", side)), selection_revision, source.texts[side]));
-        let clip = ui.clip_rect().intersect(body);
-        let divider = split_x + half;
-        let left_edge = (divider - 4.0).max(clip.left());
-        let left = Rect::from_min_max(pos2((split_x + gutter).min(left_edge), clip.top()), pos2(left_edge, clip.bottom()));
-        let right = Rect::from_min_max(pos2((divider + gutter.max(4.0)).min(clip.right()), clip.top()), clip.max);
-        let whole = Rect::from_min_max(pos2((clip.left() + gutter).min(clip.right()), clip.top()), clip.max);
-        let selection = [0, 1].map(|side| {
-            (split || side == 1).then(|| {
-                let rect = if split { [left, right][side] } else { whole };
-                PreviewSelection::new(ui, id.with(("comparison_selection", split, side)), rect, selection_revision, source.texts, side)
-            })
-        });
-        let [mut original, mut modified] = selection;
-        let mut draw = |painter: &egui::Painter, rect: Rect, no: Option<usize>, old: bool, kind: RowKind, pair: Option<(usize, usize)>, same_old: Option<usize>, horizontal: f32| {
-            let bg = match kind {
-                RowKind::Added => GOOD.gamma_multiply(0.2),
-                RowKind::Removed => BAD.gamma_multiply(0.2),
-                RowKind::Same => Color32::TRANSPARENT,
-            };
-            painter.rect_filled(rect, CornerRadius::ZERO, bg);
-            let Some(i) = no else {
-                painter.rect_filled(rect, CornerRadius::ZERO, c.white(0.02));
-                return;
-            };
-            if prefs.numbers {
-                painter.text(pos2(rect.left() + gutter - 8.0, rect.top() + height / 2.0), Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), c.fg3);
-            }
-            let text = line_text(old, i);
-            let marks = pair
-                .and_then(|(o, n)| if old { textdiff::changed_words(text, line_text(false, n)) } else { textdiff::changed_words(text, line_text(true, o)) })
-                .into_iter().flatten()
-                .map(|r| (r, if old { BAD.gamma_multiply(0.45) } else { GOOD.gamma_multiply(0.45) }));
-            let find = search.as_ref().and_then(|search| {
-                if search.original == old {
-                    return search.hit.mark(i, text);
-                }
-                // A row shown from the modified side that matched in the original: the two differ only in
-                // whitespace (with Ignore Whitespace), so the match is mapped onto the text shown.
-                let line = if search.original { same_old? } else { return None };
-                let original = indices[0].line(source.texts[0], line)?;
-                if original == text {
-                    return search.hit.mark(line, text);
-                }
-                let (range, color) = search.hit.mark(line, original)?;
-                Some((remap_ignoring_whitespace(&range, original, text)?, color))
-            });
-            let marks: Vec<_> = find.into_iter().chain(marks).collect();
-            let runs = if !prefs.syntax { None } else if old { old_hl.get(i) } else { new_hl.get(i) };
-            let mut job = highlight::job(text, runs, c.white(0.85), font.clone(), &marks);
-            if wrap {
-                let available = if !split { full_cols } else if old { left_cols } else { right_cols };
-                job.wrap = egui::text::TextWrapping { max_width: available as f32 * cw + 0.5, break_anywhere: true, ..Default::default() };
-                job.first_row_min_height = height;
-                for section in &mut job.sections {
-                    section.format.line_height = Some(height);
-                }
-            }
-            super::fonts::compose_emoji(&mut job, compose_emoji);
-            let g = ui.painter().layout_job(job);
-            let y = if wrap { rect.top() } else { rect.center().y - g.size().y / 2.0 };
-            let text_clip = Rect::from_min_max(pos2((rect.left() + gutter).min(rect.right()), rect.top()), rect.max);
-            let painter = painter.with_clip_rect(text_clip.intersect(ui.clip_rect()));
-            let pos = pos2(rect.left() + gutter + 8.0 - horizontal, y);
-            let side = usize::from(!old);
-            let select = if split && old { &mut original } else { &mut modified };
-            if let Some(select) = select {
-                let (side, line) = if !split && select.prefers_original()
-                    && let Some(previous) = same_old
-                    && indices[0].line(source.texts[0], previous) == Some(text)
-                {
-                    (0, previous)
-                } else {
-                    (side, i)
+            (DiffSource::Unstaged, 1) => {
+                let title = match &picked {
+                    Some(l) => format!("Discard {} line{}?", l.len(), plural(l.len())),
+                    None => "Discard this hunk?".into(),
                 };
-                if let Some(raw) = indices[side].line(source.texts[side], line) {
-                    select.line(&painter, rect, &g, pos, raw, raw.as_ptr().addr() - source.texts[side].as_ptr().addr(), side, ACCENT);
-                }
+                let action = Action::Patch { file, untracked, op: PatchOp::Discard, hunk, lines: picked, expected };
+                later.push(Box::new(move |app| app.confirm_act(tab, &title, "These changes are removed from the working folder. You can bring them back with Undo.", "Discard", action)));
             }
-            painter.galley(pos, g.clone(), c.fg);
-            if let Some(reports) = unicode {
-                unicode_highlight::paint(ui, id.with(("unicode", old, i)), &painter, &g, pos,
-                    reports[usize::from(!old)].line(i), 0, 0..usize::MAX, prefs.syntax, unicode_highlight::ink(c.dark));
+            (DiffSource::Unstaged, _) => {
+                let action = Action::StashHunk { file, hunk, lines: picked, expected };
+                later.push(Box::new(move |app| app.act(tab, action)));
             }
-        };
-        for row in visible_rows(&tops, viewport.top(), viewport.bottom()) {
-            let y = origin.y + tops[row];
-            let h = tops[row + 1] - tops[row];
-            if split {
-                let s = &cmp.split[row];
-                let lrect = Rect::from_min_size(pos2(split_x, y), vec2((half - 1.0).max(0.0), h));
-                let rrect = Rect::from_min_size(pos2(split_x + half, y), vec2(viewport.width() - half, h));
-                let pair = (s.changed && s.left.is_some() && s.right.is_some()).then(|| (s.left.unwrap_or(0), s.right.unwrap_or(0)));
-                draw(&painter, lrect, s.left, true, if s.changed && s.left.is_some() { RowKind::Removed } else { RowKind::Same }, pair, None, viewport.left().min(extra[0]));
-                draw(&painter, rrect, s.right, false, if s.changed && s.right.is_some() { RowKind::Added } else { RowKind::Same }, pair, None, viewport.left().min(extra[1]));
-                painter.line_segment([pos2(split_x + half - 0.5, y), pos2(split_x + half - 0.5, y + h)], Stroke::new(1.0, c.line));
-            } else {
-                let rw = &cmp.rows[row];
-                let rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, h));
-                let (no, old) = match rw.kind {
-                    RowKind::Removed => (rw.old, true),
-                    _ => (rw.new, false),
-                };
-                let unchanged_original = (rw.kind == RowKind::Same).then_some(rw.old).flatten();
-                draw(&painter, rect, no, old, rw.kind, rw.pair, unchanged_original, 0.0);
+            (DiffSource::Staged, _) => {
+                let action = Action::Patch { file, untracked, op: PatchOp::Unstage, hunk, lines: picked, expected };
+                later.push(Box::new(move |app| app.act_quiet(tab, action, true)));
             }
-        }
-        for select in [original, modified].into_iter().flatten() {
-            let runs = if prefs.syntax { [old_hl.as_slice(), new_hl.as_slice()] } else { [&[][..]; 2] };
-            select.finish(ui, runs, c.fg, |_| {});
-        }
-    });
-    let current = split_view::Scroll::from_output(&output);
-    ui.data_mut(|data| data.insert_temp(scroll_key, current));
-    if split {
-        let basis = current.total.max(1.0);
-        let viewport = (current.top / basis, (current.top + current.viewport) / basis);
-        if let Some(target) = split_view::ruler(ui, id, overview, &cmp.split_index, viewport, geometry.with(basis.to_bits()), |row| tops[row] / basis) {
-            ui.data_mut(|data| data.insert_temp(overview_key, current.clamp(target * basis)));
-            ui.ctx().request_repaint();
-        }
-    }
-    ui.advance_cursor_after_rect(body);
-}
-
-pub(super) struct ComparisonSource<'a> {
-    pub(super) texts: [&'a str; 2],
-    pub(super) unicode: Option<&'a ComparisonUnicode>,
-}
-
-pub struct ComparisonSearch<'a> {
-    hit: &'a find::Match,
-    original: bool,
-    reveal: bool,
-}
-
-fn comparison_line(cmp: &Comparison, split: bool, original: bool, number: usize) -> Option<usize> {
-    if split {
-        return cmp.split_index.lines[usize::from(!original)].row(number);
-    }
-    cmp.rows.iter().position(|r| {
-        if original && r.kind == RowKind::Same {
-            return r.old == Some(number);
-        }
-        (if original && r.kind == RowKind::Removed { r.old } else if !original && r.kind != RowKind::Removed { r.new } else { None }) == Some(number)
-    })
-}
-
-#[cfg(test)]
-#[test]
-fn headless_comparison_search_tracks_original_and_modified_line_numbers() {
-    let cmp = textdiff::compare("heading\nremoved\n", "heading\nadded\nmore\n", false);
-    assert_eq!(comparison_line(&cmp, false, true, 1), Some(1));
-    assert_eq!(comparison_line(&cmp, false, false, 1), Some(2));
-    assert_eq!(comparison_line(&cmp, true, false, 2), Some(2));
-}
-
-#[cfg(test)]
-#[test]
-fn headless_split_overview_paints_both_sides_and_navigates_at_high_dpi() {
-    use egui::{Event, Key, Modifiers, PointerButton, RawInput};
-    let ctx = egui::Context::default();
-    ctx.set_pixels_per_point(1.5);
-    let id = egui::Id::unique("split_overview_test");
-    let text: String = (0..900).map(|i| format!("Line {i} stays the same.\n")).collect();
-    let cmp = textdiff::compare(&format!("Removed\n{text}"), &format!("{text}Added\n"), false);
-    let prefs = EditorPrefs { font: FontId::monospace(12.0), tab: 4, crlf: false, syntax: false, numbers: true };
-    let run = |split, events| {
-        let mut out = ctx.run_ui(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(710.0, 460.0))),
-                events,
-                ..Default::default()
-            },
-            |ui| compare_view(ui, id, (1, false), &cmp, &prefs, split, true, &(true, Vec::new(), Vec::new()), ComparisonSource { texts: ["", ""], unicode: None }, false, false, &mut None, None),
-        );
-        out.textures_delta.clear();
-        out.shapes
-    };
-    let shapes = run(true, vec![]);
-    let ruler = ctx.read_response(id.with("overview_ruler")).expect("fixed overview ruler");
-    let marks = |shape: &egui::epaint::ClippedShape, color, left| {
-        matches!(&shape.shape, egui::Shape::Rect(marker)
-            if marker.fill == color
-                && ruler.rect.contains(marker.rect.center())
-                && (marker.rect.center().x < ruler.rect.center().x) == left)
-    };
-    assert!(shapes.iter().any(|s| marks(s, BAD, true)));
-    assert!(shapes.iter().any(|s| marks(s, GOOD, false)));
-
-    let pos = pos2(ruler.rect.center().x, ruler.rect.top() + ruler.rect.height() * 0.7);
-    let click = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
-    run(true, vec![Event::PointerMoved(pos), click(true)]);
-    run(true, vec![click(false)]);
-    run(true, vec![]);
-    let scroll = || ctx.data_mut(|data| data.get_temp::<split_view::Scroll>(id.with("comparison_scroll"))).unwrap();
-    assert!(scroll().top > scroll().total * 0.6);
-    let key = |key| Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
-    run(true, vec![key(Key::End)]);
-    run(true, vec![]);
-    assert!((scroll().top - scroll().clamp(f32::MAX)).abs() < 1.0);
-    run(true, vec![key(Key::Home)]);
-    run(true, vec![]);
-    assert_eq!(scroll().top, 0.0);
-    run(false, vec![]);
-    run(false, vec![]);
-    assert!(ctx.read_response(id.with("overview_ruler")).is_none(), "inline view has no overview rail");
-}
-
-#[cfg(test)]
-#[test]
-fn headless_unicode_decorations_cover_original_and_modified_comparisons() {
-    let ctx = egui::Context::default();
-    let id = egui::Id::unique("unicode_comparison");
-    let old = "café 👩🏽‍💻\noriginal a\u{200b}b\n";
-    let new = "café 👩🏽‍💻\nmodified payp\u{430}l\n";
-    let cmp = textdiff::compare(old, new, false);
-    let data = [old, new].map(|text| Arc::new(unicode_highlight::Report::scan("fixture.txt", text)));
-    let prefs = EditorPrefs { font: FontId::monospace(12.0), tab: 4, crlf: false, syntax: false, numbers: true };
-    let color = unicode_highlight::ink(p().dark);
-    for split in [false, true] {
-        let mut outcome = ctx.run_ui(
-            egui::RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 500.0))),
-                ..Default::default()
-            },
-            |ui| compare_view(ui, id, (1, false), &cmp, &prefs, split, true, &(true, Vec::new(), Vec::new()), ComparisonSource { texts: [old, new], unicode: Some(&data) }, false, false, &mut None, None),
-        );
-        outcome.textures_delta.clear();
-        let markers: Vec<_> = outcome.shapes.iter().filter_map(|shape| {
-            if let egui::Shape::Rect(rect) = &shape.shape && rect.stroke.color == color {
-                Some(rect.rect.center().x)
-            } else {
-                None
+            (DiffSource::Commit(sha), _) => {
+                let action = Action::RevertHunk { sha: sha.clone(), parent: target.parent.clone(), file, hunk, lines: picked };
+                later.push(Box::new(move |app| app.act(tab, action)));
             }
-        }).collect();
-        assert_eq!(markers.len(), 2, "only the suspicious code points, split={split}");
-        if split {
-            assert!(markers[0] < 440.0 && markers[1] > 440.0, "{markers:?}");
+            _ => {}
         }
     }
 }
 
-#[cfg(test)]
-#[test]
-fn headless_read_only_split_selects_and_copies_each_source() {
-    use egui::{Event, Key, Modifiers, OutputCommand, PointerButton, RawInput};
-    let ctx = egui::Context::default();
-    let id = egui::Id::unique("copy_comparison");
-    let old = "old first\r\ncafé 👩🏽‍💻\r\nold third\r\n";
-    let new = "new first\ncafé 👩🏽‍💻\nnew third\n";
-    let cmp = textdiff::compare(old, new, false);
-    let prefs = EditorPrefs { font: FontId::monospace(12.0), tab: 4, crlf: false, syntax: false, numbers: true };
-    let run = |events| {
-        let mut outcome = ctx.run_ui(
-            RawInput {
-                screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 500.0))),
-                events,
-                ..Default::default()
-            },
-            |ui| compare_view(ui, id, (1, false), &cmp, &prefs, true, false, &(true, Vec::new(), Vec::new()), ComparisonSource { texts: [old, new], unicode: None }, false, false, &mut None, None),
-        );
-        outcome.textures_delta.clear();
-        outcome.platform_output.commands.into_iter().filter_map(|command| {
-            if let OutputCommand::CopyText(text) = command { Some(text) } else { None }
-        }).collect::<Vec<_>>()
-    };
-    run(vec![]);
-    let pointer = |pos, pressed| Event::PointerButton {
-        pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE,
-    };
-    let pane = |side: usize| ctx.read_response(id.with(("comparison_selection", true, side))).unwrap().rect;
-    let left = pane(0);
-    let from = pos2(left.left() + 2.0, left.top() + 8.0);
-    let to = pos2(left.left() + 200.0, left.top() + 26.0);
-    run(vec![Event::PointerMoved(from), pointer(from, true)]);
-    run(vec![Event::PointerMoved(to)]);
-    run(vec![pointer(to, false)]);
-    assert_eq!(run(vec![Event::Copy]), ["old first\r\ncafé 👩🏽‍💻"]);
+/// The Hunk view's actions on each hunk, and the label of each on picked lines (from its index
+/// and the number of lines).
+type HunkActions = (&'static [&'static str], fn(usize, usize) -> String);
 
-    let right = pane(1);
-    let point = pos2(right.left() + 14.0, right.top() + 8.0);
-    run(vec![Event::PointerMoved(point), pointer(point, true)]);
-    run(vec![pointer(point, false)]);
-    let select_all = Event::Key { key: Key::A, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND };
-    assert_eq!(run(vec![select_all, Event::Copy]), [new]);
+fn plural(n: usize) -> &'static str {
+    if n == 1 { "" } else { "s" }
 }
 
-/// The file, read-only, with line numbers and colours.
-#[derive(Default)]
-struct FileLines<'a> {
-    removed: &'a [bool],
-    aligned: Option<&'a [Option<usize>]>,
-    jump: Option<usize>,
-    scroll: Option<f32>,
-    row_height: Option<f32>,
-    folds: Option<&'a mut folding::Folds>,
-}
-
-#[derive(Default)]
-struct FileLineIndex {
-    // A scrolling frame only needs the line index for rows inside the viewport.
-    anchors: Vec<usize>,
-    count: usize,
-    longest: usize,
-}
-
-impl FileLineIndex {
-    const STRIDE: usize = 64;
-
-    fn new(text: &str) -> Self {
-        let mut index = Self::default();
-        for (number, line) in text.lines().enumerate() {
-            if number % Self::STRIDE == 0 {
-                index.anchors.push(line.as_ptr().addr() - text.as_ptr().addr());
-            }
-            index.count += 1;
-            index.longest = index.longest.max(line.len());
-        }
-        index
-    }
-
-    fn line<'a>(&self, text: &'a str, row: usize) -> Option<&'a str> {
-        let start = *self.anchors.get(row / Self::STRIDE)?;
-        text[start..].lines().nth(row % Self::STRIDE)
-    }
-}
-
-fn cached_file_lines(ui: &Ui, id: egui::Id, revision: FileRevision, text: &str) -> Arc<FileLineIndex> {
-    let cached = ui.data_mut(|data| data.get_temp::<(FileRevision, Arc<FileLineIndex>)>(id));
-    cached.filter(|(key, _)| *key == revision).map(|(_, index)| index).unwrap_or_else(|| {
-        let index = Arc::new(FileLineIndex::new(text));
-        ui.data_mut(|data| data.insert_temp(id, (revision, index.clone())));
-        index
-    })
-}
-
-#[allow(clippy::too_many_arguments)]
-fn file_lines(ui: &mut Ui, file: &str, text: &str, wrap: bool, dark: bool, prefs: &EditorPrefs, revision: FileRevision, hit: Option<&find::Match>, reveal: bool, view: FileLines<'_>) -> split_view::Pane {
-    let c = p();
-    let compose_emoji = super::fonts::use_emoji_font(ui.ctx());
-    let font = &prefs.font;
-    let height = view.row_height.unwrap_or_else(|| editor_line_height(font));
-    let gutter = if prefs.numbers { GUTTER } else if view.folds.as_deref().is_some_and(folding::Folds::any) { 18.0 } else { 0.0 };
-    let id = ui.scope_id().with(("file_hl", file));
-    type CachedSyntax = Arc<Mutex<ParseCache<FileHighlightKey, Vec<Runs>>>>;
-    let parsed = ui.data_mut(|data| {
-        data.get_temp::<CachedSyntax>(id).unwrap_or_else(|| {
-            let cache = CachedSyntax::default();
-            data.insert_temp(id, cache.clone());
-            cache
-        })
-    });
-    let runs = syntax_runs(
-        &mut parsed.lock().expect("syntax cache lock"), ui.ctx(),
-        (revision, dark, prefs.syntax), file, text,
-    );
-    type CachedUnicode = Arc<Mutex<ParseCache<FileRevision, unicode_highlight::Report>>>;
-    let parsed_unicode = ui.data_mut(|data| {
-        data.get_temp::<CachedUnicode>(id).unwrap_or_else(|| {
-            let cache = CachedUnicode::default();
-            data.insert_temp(id, cache.clone());
-            cache
-        })
-    });
-    let unicode = parsed_unicode.lock().expect("Unicode cache lock")
-        .get(ui.ctx(), revision, file, text, unicode_highlight::Report::scan);
-    if unicode.as_ref().is_some_and(|report| report.more) {
-        unicode_highlight::caption(ui);
-    }
-    let index = cached_file_lines(ui, id.with("line_index"), revision, text);
-    let cw = char_width(ui, font);
-    let longest = index.longest as f32 * cw + gutter + 20.0;
-    let columns = ((ui.available_width() - gutter - 8.0 - 6.0).max(cw * 10.0) / cw).floor() as usize;
-    let fold_generation = view.folds.as_deref().map_or(0, folding::Folds::generation);
-    let visible = view.folds.as_deref().filter(|folds| folds.has_collapsed()).map(|folds| {
-        let key = (revision, fold_generation);
-        let id = id.with("visible_lines");
-        let cached = ui.data_mut(|data| data.get_temp::<((FileRevision, u64), Arc<folding::VisibleLines>)>(id));
-        cached.filter(|(cached, _)| *cached == key).map(|(_, rows)| rows).unwrap_or_else(|| {
-            let rows = Arc::new(folds.visible_lines(index.count));
-            ui.data_mut(|data| data.insert_temp(id, (key, rows.clone())));
-            rows
-        })
-    });
-    let line_at = |row: usize| {
-        if let Some(visible) = visible.as_ref() {
-            visible.get(row)
-        } else {
-            view.aligned.map_or(Some(row), |alignment| alignment.get(row).copied().flatten())
-        }
-    };
-    let rows = visible.as_ref().map_or_else(|| view.aligned.map_or(index.count, <[_]>::len), |rows| rows.len());
-    let tops = wrap.then(|| {
-        let tops_id = id.with("file_tops");
-        let tops_key = (revision, columns, height.to_bits(), fold_generation);
-        let cached = ui.data_mut(|d| d.get_temp::<(FileRowsKey, Arc<Vec<f32>>)>(tops_id));
-        cached.filter(|(key, _)| *key == tops_key).map(|(_, tops)| tops).unwrap_or_else(|| {
-            let mut lines = text.lines();
-            let mut next = 0;
-            let tops = Arc::new(sized_row_tops(rows, height, |row| {
-                if let Some(line) = line_at(row) {
-                    let text = lines.nth(line - next);
-                    next = line + 1;
-                    text.map_or(1, |line| wrapped_lines(line, columns))
-                } else {
-                    1
-                }
-            }));
-            ui.data_mut(|data| data.insert_temp(tops_id, (tops_key, tops.clone())));
-            tops
-        })
-    });
-    let row_top = |row| {
-        tops.as_ref().map_or(row as f32 * height, |tops| tops[row])
-    };
-    let total = row_top(rows);
-    let mut scroll = egui::ScrollArea::both().id_salt(("file", file)).auto_shrink([false, false]).content_margin(0);
-    if let Some(offset) = view.scroll {
-        scroll = scroll.vertical_scroll_offset(offset);
-    }
-    let visual_row = |line| if let Some(visible) = &visible {
-        visible.find(line)
-    } else {
-        view.aligned.map_or(Some(line), |aligned| aligned.iter().position(|candidate| *candidate == Some(line)))
-    };
-    let jump = view.jump.and_then(visual_row);
-    if let Some(line) = jump.filter(|&line| line < rows) {
-        scroll = scroll.vertical_scroll_offset((row_top(line) - ui.available_height() / 3.0).max(0.0));
-    }
-    if reveal && let Some(hit) = hit
-        && let Some(row) = visual_row(hit.line).filter(|&row| row < rows)
-        && let Some(line) = index.line(text, hit.line)
-    {
-        let marks = hit.mark(hit.line, line);
-        let columns_before = marks.map_or(0, |(range, _)| line[..range.start].chars().count());
-        let offset = if wrap { columns_before / columns } else { 0 };
-        scroll = scroll.vertical_scroll_offset(row_top(row) + offset as f32 * height);
-        if !wrap {
-            let x = columns_before as f32 * cw + gutter + 8.0;
-            scroll = scroll.horizontal_scroll_offset((x - ui.available_width() / 2.0).max(0.0));
-        }
-    }
-    let mut toggle = None;
-    let mut fold_all = None;
-    let output = scroll.show_viewport(ui, |ui, viewport| {
-        let width = if wrap { ui.available_width() } else { longest.max(ui.available_width()) };
-        let (_, _) = ui.allocate_exact_size(vec2(width, total.max(viewport.height())), Sense::hover());
-        let clip = ui.clip_rect();
-        let select_rect = Rect::from_min_max(pos2((clip.left() + gutter).min(clip.right()), clip.top()), clip.max);
-        let mut selection = PreviewSelection::new(ui, id.with("selection"), select_rect, revision, [text, text], 1);
-        let origin = ui.min_rect().min;
-        let onscreen = if let Some(tops) = &tops {
-            visible_rows(tops, viewport.top(), viewport.bottom())
-        } else {
-            let start = ((viewport.top() / height).floor() as usize).min(rows);
-            let end = ((viewport.bottom() / height).ceil() as usize).min(rows);
-            start..end.max(start)
-        };
-        for row in onscreen {
-            let top = row_top(row);
-            let y = origin.y + top;
-            let Some(i) = line_at(row) else { continue };
-            let Some(line) = index.line(text, i) else { continue };
-            if view.removed.get(i) == Some(&true) {
-                let rect = Rect::from_min_size(pos2(origin.x, y), vec2(width, row_top(row + 1) - top));
-                ui.painter().rect_filled(rect, 0, BAD.gamma_multiply(0.2));
-            }
-            if prefs.numbers {
-                ui.painter().text(pos2(origin.x + gutter - 8.0, y + height / 2.0), Align2::RIGHT_CENTER, (i + 1).to_string(), font.clone(), c.white(0.33));
-            }
-            if let Some(folds) = view.folds.as_deref() && folds.foldable(i) {
-                let rect = Rect::from_min_size(pos2(origin.x, y), vec2(16.0, height));
-                let response = ui.interact(rect, id.with(("fold_line", i)), Sense::click());
-                let collapsed = folds.collapsed(i);
-                let label = if collapsed { "Unfold" } else { "Fold" };
-                response.widget_info(|| egui::WidgetInfo::labeled(
-                    egui::Role::Button, ui.is_enabled(), format!("{label} line {}", i + 1)
-                ));
-                widgets::chevron(ui, rect, !collapsed, 12.0, if response.hovered() || collapsed { c.fg } else { c.fg3 });
-                if response.clicked() {
-                    toggle = Some(i);
-                }
-            }
-            let marks = hit.and_then(|hit| hit.mark(i, line));
-            let mut job = highlight::job(line, runs.as_ref().and_then(|runs| runs.get(i)), c.white(0.85), font.clone(), marks.as_slice());
-            if wrap {
-                job.wrap = egui::text::TextWrapping { max_width: columns as f32 * cw + 0.5, break_anywhere: true, ..Default::default() };
-                for section in &mut job.sections {
-                    section.format.line_height = Some(height);
-                }
-            }
-            super::fonts::compose_emoji(&mut job, compose_emoji);
-            let g = ui.painter().layout_job(job);
-            let top = if wrap { y } else { y + height / 2.0 - g.size().y / 2.0 };
-            let pos = pos2(origin.x + gutter + 8.0, top);
-            let row_rect = Rect::from_min_max(pos2(origin.x + gutter, y), pos2(origin.x + width, y + row_top(row + 1) - row_top(row)));
-            let painter = ui.painter().with_clip_rect(row_rect.intersect(ui.clip_rect()));
-            selection.line(&painter, row_rect, &g, pos, line, line.as_ptr().addr() - text.as_ptr().addr(), 1, ACCENT);
-            ui.painter().galley(pos, g.clone(), c.fg);
-            if let Some(report) = &unicode {
-                let painter = ui.painter().with_clip_rect(row_rect.intersect(ui.clip_rect()));
-                unicode_highlight::paint(ui, id.with(("unicode", i)), &painter, &g, pos,
-                    report.line(i), 0, 0..usize::MAX, prefs.syntax, unicode_highlight::ink(dark));
-            }
-        }
-        let syntax = runs.as_deref().map_or(&[][..], Vec::as_slice);
-        selection.finish(ui, [syntax; 2], c.fg, |ui| {
-            if let Some(folds) = view.folds.as_deref().filter(|folds| folds.any()) {
-                ui.separator();
-                if ui.button("Fold All").clicked() {
-                    fold_all = Some(true);
-                    ui.close();
-                }
-                if ui.add_enabled(folds.has_collapsed(), egui::Button::new("Unfold All")).clicked() {
-                    fold_all = Some(false);
-                    ui.close();
-                }
-            }
-        });
-    });
-    if let Some(folds) = view.folds {
-        if let Some(row) = toggle {
-            folds.toggle(row);
-        }
-        match fold_all {
-            Some(true) => folds.fold_all(),
-            Some(false) => folds.unfold_all(),
-            None => {}
-        }
-        if toggle.is_some() || fold_all.is_some() {
-            ui.ctx().request_repaint();
-        }
-    }
-    split_view::Pane {
-        scroll: split_view::Scroll::from_output(&output),
-        lines: tops.map_or(split_view::LineTops::Fixed(height), split_view::LineTops::Consecutive),
-        inset: 0.0,
+/// The Hunk view's actions on picked lines of a working-folder change.
+fn unstaged_lines(action: usize, n: usize) -> String {
+    let verb = ["Stage", "Discard"].get(action).copied();
+    match verb {
+        Some(verb) => format!("{verb} {n} Line{}", plural(n)),
+        None => format!("Stash {n} Selected Line{}", plural(n)),
     }
 }
 
@@ -2223,46 +1031,6 @@ fn paint_image_backdrop(painter: &egui::Painter, rect: Rect) {
             painter.rect_filled(Rect::from_min_size(at, Vec2::splat(cell)), CornerRadius::ZERO, a);
         }
     }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn wrapped_rows_take_their_screen_lines() {
-        use super::{row_tops, visible_rows, wrapped_lines, LINE};
-        assert_eq!(wrapped_lines("", 10), 1);
-        assert_eq!(wrapped_lines("0123456789", 10), 1);
-        assert_eq!(wrapped_lines("0123456789a", 10), 2);
-        assert_eq!(wrapped_lines("\tab", 4), 2);
-        let tops = row_tops(3, |r| [1, 3, 1][r]);
-        assert_eq!(tops, vec![0.0, LINE, LINE * 4.0, LINE * 5.0]);
-        // The tall second row is shown while any of its lines are in view.
-        assert_eq!(visible_rows(&tops, LINE * 2.0, LINE * 3.0), 1..2);
-        assert_eq!(visible_rows(&tops, 0.0, LINE * 10.0), 0..3);
-        assert_eq!(visible_rows(&tops, LINE * 4.5, LINE * 10.0), 2..3);
-    }
-}
-
-/// `range` of `from`, moved to the same non-whitespace characters of `to` (the same text apart from whitespace).
-fn remap_ignoring_whitespace(range: &std::ops::Range<usize>, from: &str, to: &str) -> Option<std::ops::Range<usize>> {
-    let before = from.get(..range.start)?.chars().filter(|c| !c.is_whitespace()).count();
-    let inside = from.get(range.clone())?.chars().filter(|c| !c.is_whitespace()).count();
-    if inside == 0 {
-        return None;
-    }
-    let mut seen = 0;
-    let (mut start, mut end) = (None, None);
-    for (at, c) in to.char_indices().filter(|(_, c)| !c.is_whitespace()) {
-        if seen == before {
-            start = Some(at);
-        }
-        seen += 1;
-        if seen == before + inside {
-            end = Some(at + c.len_utf8());
-            break;
-        }
-    }
-    Some(start?..end?)
 }
 
 /// The cache name of a previewed picture. egui's loaders pick a decoder from the extension, so an SVG's name ends in
